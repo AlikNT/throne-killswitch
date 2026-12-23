@@ -1,0 +1,644 @@
+#!/usr/bin/perl
+use strict;
+use warnings;
+use Socket qw(AF_INET AF_INET6 inet_pton inet_ntop PF_ROUTE SOCK_RAW MSG_DONTWAIT);
+use FindBin qw($RealBin);
+use File::Temp qw(tempfile);
+use Fcntl qw(:flock);
+use POSIX qw(setsid);
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
+
+use constant TRIAL_SECONDS => 60;
+
+my $anchor = 'com.apple/000.throne-ks';
+my $runtime = '/var/run/throne-ks';
+my $pfctl = '/sbin/pfctl';
+
+# The kernel names utun interfaces after the control socket unit minus one.
+# Never infer ownership from a route, interface index or private IP alone.
+sub snapshot {
+    my (@args) = @_;
+    local $ENV{LC_ALL} = 'C';
+    open my $fh, '-|', @args or die "$args[0]: $!\n";
+    my @lines;
+    while (<$fh>) {
+        push @lines, $_ if $args[0] ne '/usr/sbin/netstat' || /^kctl\s/;
+    }
+    close $fh or die "$args[0] failed\n";
+    return @lines;
+}
+
+sub detect {
+    my ($owner) = @_;
+    $$owner = undef if $owner;
+    my %units;
+    for (snapshot('/usr/sbin/netstat', '-anv', '-f', 'system')) {
+        next unless /^kctl\s+.*?\bThroneCore:([0-9]+)\s+.*?\s([1-9][0-9]{0,5})\s+[0-9]+\s+com\.apple\.net\.utun_control\s*$/;
+        $units{$1}{"utun" . ($2 - 1)} = 1;
+    }
+    return 'none' unless keys %units;
+    my %owned;
+    for (snapshot('/bin/ps', '-axo', 'pid=,uid=,comm=')) {
+        next unless m{^\s*([0-9]+)\s+0\s+/Applications/Throne\.app/Contents/MacOS/ThroneCore\s*$};
+        my $pid = $1;
+        $owned{$_} = $pid for keys %{$units{$pid} // {}};
+    }
+    return 'none' unless keys(%owned) == 1;
+    my ($name) = keys %owned;
+    my ($line) = snapshot('/sbin/ifconfig', $name);
+    return 'none' unless defined $line && $line =~ /^\Q$name\E: flags=\w+<([^>]+)>/;
+    my %flags = map { $_ => 1 } split /,/, $1;
+    return 'none' unless $flags{UP} && $flags{RUNNING} && $flags{POINTOPOINT};
+    $$owner = $owned{$name} if $owner;
+    return $name;
+}
+
+sub auto_tun {
+    my ($owner) = @_;
+    my $tun = eval { detect($owner) };
+    warn "Tunnel detection failed: $@" if $@;
+    return $tun // 'none';
+}
+
+sub with_tunnel {
+    my ($base, $name) = @_;
+    return $base if $name eq 'none';
+    $base =~ s/^(pass out quick on lo0 all no state)$/$1\npass out quick on $name all no state/m
+        or die "Invalid rule template\n";
+    return $base;
+}
+
+# All writers hold the main lock. A watcher only consumes validated snapshots,
+# never a config file which may be half-written during a reconnect.
+sub save_mode {
+    my ($base) = @_;
+    if (!defined $base) {
+        unlink "$runtime/auto" or die "unlink auto: $!\n" if -e "$runtime/auto";
+        return;
+    }
+    open my $fh, '>', "$runtime/pending" or die "pending: $!\n";
+    print {$fh} $base or die "write template: $!\n";
+    close $fh or die "close template: $!\n";
+    rename "$runtime/pending", "$runtime/auto" or die "save template: $!\n";
+}
+
+sub route_socket {
+    socket(my $sock, PF_ROUTE, SOCK_RAW, 0) or return;
+    return $sock;
+}
+
+# Darwin net/route.h: every routing message starts with msglen, version,
+# type. A notification only triggers discovery; never trust it for ownership.
+sub route_event {
+    my ($sock, $timeout) = @_;
+    my $read = '';
+    vec($read, fileno($sock), 1) = 1;
+    my $ready = select($read, undef, undef, $timeout);
+    return 0 if $ready == 0 || ($ready < 0 && $!{EINTR});
+    die "route select: $!\n" if $ready < 0;
+    my $changed = 0;
+    # Bound each batch so a busy routing socket cannot starve the timer.
+    for (1..256) {
+        my $packet;
+        unless (defined recv($sock, $packet, 65535, MSG_DONTWAIT)) {
+            last if $!{EAGAIN} || $!{EWOULDBLOCK} || $!{EINTR};
+            die "route read: $!\n";
+        }
+        my ($len, $version, $type) = unpack('SCC', $packet);
+        die "invalid routing message\n" if length($packet) < 4 || $version != 5 || $len != length($packet);
+        # RTM_NEWADDR, RTM_DELADDR, RTM_IFINFO, RTM_IFINFO2.
+        next unless $type == 12 || $type == 13 || $type == 14 || $type == 18;
+        Time::HiRes::usleep(50_000) unless $changed;
+        $changed = 1;
+    }
+    return $changed;
+}
+
+sub monitor {
+    my ($lock, $sock, $owner) = @_;
+    my $next_check = clock_gettime(CLOCK_MONOTONIC) + 10;
+    my $retry = 0;
+    my $stop = 0;
+    local $SIG{INT} = local $SIG{TERM} = local $SIG{HUP} = sub { $stop = 1 };
+    print "Watching ThroneCore. Ctrl-C removes the tunnel exception.\n";
+    warn scalar(localtime) . ($sock ? " PF_ROUTE active\n" : " PF_ROUTE unavailable, polling\n");
+    while (1) {
+        flock $lock, LOCK_UN or die "unlock: $!\n";
+        my $event = 0;
+        until ($stop) {
+            my $left = $next_check - clock_gettime(CLOCK_MONOTONIC);
+            last if $left <= 0;
+            if (!$sock) {
+                sleep 1;
+                last;
+            }
+            $event = eval { route_event($sock, $left < 1 ? $left : 1) };
+            if ($@) {
+                warn "$@Switching to polling\n";
+                undef $sock;
+                last;
+            }
+            last if $event || $retry || !-e "$runtime/auto" || ($owner && !kill(0, $owner));
+        }
+        flock $lock, LOCK_EX or die "lock: $!\n";
+        last unless -e "$runtime/auto";
+        my $stopping = $stop;
+        my $next = $stopping ? 'none' : auto_tun(\$owner);
+        my $ok = eval {
+            my $live = loaded();
+            my ($before) = $live =~ /\bon (utun[0-9]{1,6})\b/;
+            if (!blocked($live) || ($before // 'none') ne $next) {
+                open my $fh, '<', "$runtime/auto" or die "template: $!\n";
+                my $base = do { local $/; <$fh> };
+                die "Incomplete template\n" unless blocked($base);
+                my $new = with_tunnel($base, $next);
+                pf($new, '-a', $anchor, '-o', 'none', '-f', '-');
+                warn scalar(localtime) . " Tunnel rule: $next\n";
+            }
+            1;
+        };
+        warn "Watch update failed: $@" unless $ok;
+        $retry = !$ok || ($event && $next eq 'none');
+        die "Could not remove tunnel rule. Inspect status.\n" if $stopping && !$ok;
+        last if $stopping;
+        if (clock_gettime(CLOCK_MONOTONIC) >= $next_check) {
+            # A failed watch exits nonzero so launchd can reacquire PF.
+            die "PF reference or parent hook lost\n"
+                unless running() && hooked() && defined reference();
+            if (!$sock) {
+                $sock = route_socket();
+                warn "PF_ROUTE restored\n" if $sock;
+            }
+            $next_check = clock_gettime(CLOCK_MONOTONIC) + 10;
+        }
+    }
+}
+
+sub generate {
+    my ($file, $tun, $options_out) = @_;
+    # Parse as data only. Never interpolate unchecked strings into PF rules.
+    open my $fh, '<', $file or die "$file: $!\n";
+    my (%groups, $name);
+    my %options;
+    while (<$fh>) {
+        s/#.*//;
+        s/^\s+|\s+$//g;
+        next unless length;
+        if (!defined $name && /^(lan|airdrop|server_ipv6)\s*=\s*(yes|no)$/) {
+            die "Line $.: duplicate $1\n" if exists $options{$1};
+            $options{$1} = $2 eq 'yes';
+            next;
+        }
+        if (/^\[([a-z][a-z0-9_]{0,23})\]$/) {
+            $name = $1;
+            die "Line $.: duplicate group\n" if exists $groups{$name};
+            $groups{$name} = {};
+            next;
+        }
+        die "Line $.: expected group or ips/tcp/udp assignment\n"
+            unless defined $name && /^(ips|tcp|udp)\s*=\s*(.+)$/;
+        my ($key, $values) = ($1, $2);
+        die "Line $.: duplicate $key\n" if exists $groups{$name}{$key};
+        my %seen;
+        for my $item (split /\s*,\s*/, $values, -1) {
+            if ($key eq 'ips') {
+                my $family = $item =~ /:/ ? AF_INET6 : AF_INET;
+                my $packed = $item =~ /\A[0-9a-fA-F.:]+\z/ && inet_pton($family, $item);
+                die "Line $.: invalid IP address\n" unless $packed;
+                die "Line $.: IPv6 server requires server_ipv6 = yes before the first group\n"
+                    if $family == AF_INET6 && !$options{server_ipv6};
+                $item = inet_ntop($family, $packed);
+            } else {
+                die "Line $.: invalid port\n"
+                    unless $item =~ /\A[1-9][0-9]{0,4}\z/ && $item <= 65535;
+            }
+            push @{$groups{$name}{$key}}, $item unless $seen{$item}++;
+        }
+    }
+    close $fh or die "$file: $!\n";
+    die "No groups defined\n" unless keys %groups;
+
+    my (@tables, @passes);
+    my $af = $options{server_ipv6} ? '' : 'inet ';
+    for my $group (sort keys %groups) {
+        my $g = $groups{$group};
+        die "[$group] requires ips and at least one tcp or udp port\n"
+            unless $g->{ips} && ($g->{tcp} || $g->{udp});
+        my $table = "<ks_$group>";
+        push @tables, "table $table const { " . join(', ', @{$g->{ips}}) . " }";
+        for my $proto (qw(tcp udp)) {
+            next unless $g->{$proto};
+            my $ports = join(', ', @{$g->{$proto}});
+            # Existing TCP streams may predate PF. The implicit flags S/SA
+            # would drop their data packets until Throne reconnects.
+            my $options = $proto eq 'tcp' ? 'flags any no state' : 'no state';
+            push @passes, "pass out quick ${af}proto $proto to $table port { $ports } $options";
+        }
+    }
+    push @tables, 'table <local_nets> const { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, fc00::/7, fe80::/10 }'
+        if $options{lan};
+    my @rules = (@tables, 'pass out quick on lo0 all no state');
+    push @rules,
+        'pass out quick inet proto udp from any port 68 to any port 67 no state',
+        'pass out quick inet6 proto udp from any port 546 to any port 547 no state',
+        'pass out quick inet6 proto 58 all icmp6-type { 133 135 136 } no state',
+        @passes;
+
+    # Explicit server ports take precedence. Neither exception should open DNS.
+    if ($options{lan} || $options{airdrop}) {
+        push @rules, 'block drop out quick proto { tcp udp } to any port { 53, 853 }';
+    }
+    if ($options{airdrop}) {
+        # AWDL uses mDNS and a peer-advertised TCP port. Include TCP replies.
+        push @rules,
+            'pass out quick on awdl0 inet6 proto udp from fe80::/10 to { ff02::fb, fe80::/10 } port 5353 no state',
+            'pass out quick on awdl0 inet6 proto tcp from fe80::/10 to fe80::/10 flags any no state';
+    }
+    if ($options{lan}) {
+        # Keep AWDL independent of the broad LAN link-local permission.
+        push @rules,
+            'pass out quick on ! awdl0 to <local_nets> no state',
+            'pass out quick on ! awdl0 proto udp to { 224.0.0.251, ff02::fb } port 5353 no state';
+    }
+    push @rules, 'block drop out quick all';
+    %$options_out = %options if $options_out;
+    return with_tunnel(join("\n", @rules, ''), $tun // 'none');
+}
+
+# Use a private, unlinked file for stdin. Capture the actual pfctl PID for -E.
+sub pf {
+    my ($input, @args) = @_;
+    my ($in, $path);
+    if (length $input) {
+        ($in, $path) = tempfile(DIR => '/private/tmp');
+        unlink $path or die "unlink: $!\n";
+        print {$in} $input or die "write: $!\n";
+        seek $in, 0, 0 or die "seek: $!\n";
+    } else {
+        open $in, '<', '/dev/null' or die "stdin: $!\n";
+    }
+    my $pid = open my $reader, '-|';
+    die "fork: $!\n" unless defined $pid;
+    unless ($pid) {
+        open STDIN, '<&', $in or die "stdin: $!\n";
+        open STDERR, '>&', \*STDOUT or die "stderr: $!\n";
+        exec {$pfctl} $pfctl, @args or die "pfctl: $!\n";
+    }
+    my $out = do { local $/; <$reader> } // '';
+    close $reader or die "pfctl @args failed: $out\n";
+    $out =~ s/^.*ALTQ.*\n//mg;
+    return wantarray ? ($out, $pid) : $out;
+}
+
+sub reference {
+    return unless -e "$runtime/ref";
+    open my $fh, '<', "$runtime/ref" or die "ref: $!\n";
+    my $id = <$fh> // '';
+    die "Invalid PF reference file\n" unless $id =~ /\A([0-9]+) ([0-9]+)\n\z/;
+    my ($pid, $token) = ($1, $2);
+    my $refs = pf('', '-s', 'References');
+    return $token if $refs =~ /^\h*\Q$pid\E\h+[^\n]*?(?<!\S)\Q$token\E(?=\s|$)/m;
+    return;
+}
+
+sub acquire {
+    my ($out, $pid) = pf('', '-E');
+    die "Missing PF reference token: $out\n" unless $out =~ /^Token\s*:\s*([0-9]+)\s*$/m;
+    my $token = $1;
+    eval {
+        open my $fh, '>', "$runtime/new" or die "new: $!\n";
+        print {$fh} "$pid $token\n" or die "write ref: $!\n";
+        close $fh or die "close ref: $!\n";
+        rename "$runtime/new", "$runtime/ref" or die "rename: $!\n";
+        1;
+    } or do {
+        my $error = $@;
+        pf('', '-X', $token);
+        die $error;
+    };
+    return $token;
+}
+
+sub hooked {
+    return scalar pf('', '-s', 'rules') =~ /^\h*anchor "com\.apple\/\*"(?: all)?\h*$/m;
+}
+sub running {
+    return scalar pf('', '-s', 'info') =~ /^Status:\s+Enabled\b/m;
+}
+sub loaded {
+    my $out = pf('', '-a', $anchor, '-s', 'rules');
+    # macOS can return exit code 0 and EINVAL for a nonexistent anchor.
+    # Confirm absence in the parent before treating that as empty.
+    if ($out =~ /\A\s*pfctl: DIOCGETRULES: Invalid argument\s*\z/) {
+        my $children = pf('', '-a', 'com.apple', '-s', 'Anchors');
+        my ($leaf) = $anchor =~ m{/([^/]+)$};
+        return '' unless $children =~ /pfctl:|\Q$leaf\E/;
+    }
+    die "Cannot inspect anchor: $out" if $out =~ /^pfctl:/m;
+    return $out;
+}
+sub blocked {
+    return $_[0] =~ /(?:^|\n)block (?:drop )?out quick all\s*\z/;
+}
+sub validate {
+    pf($_[0], '-a', $anchor, '-o', 'none', '-nf', '-');
+}
+
+# The launch daemon must not wait for netstat, process enumeration or
+# user configuration before blocking. Keep the same anchor and PF reference
+# through the atomic switch to the full policy, including on startup errors.
+sub early_block {
+    my $rules = <<'PF';
+pass out quick on lo0 all no state
+pass out quick inet proto udp from any port 68 to any port 67 no state
+pass out quick inet6 proto udp from any port 546 to any port 547 no state
+pass out quick inet6 proto 58 all icmp6-type { 133 135 136 } no state
+block drop out quick all
+PF
+    pf($rules, '-a', $anchor, '-o', 'none', '-f', '-');
+    acquire() unless defined reference();
+    # macOS loads the parent ruleset in a separate launchd job.
+    for (1..30) {
+        if (hooked()) {
+            pf($rules, '-a', $anchor, '-o', 'none', '-f', '-') unless blocked(scalar loaded());
+            if (running() && blocked(scalar loaded())) {
+                my $now = Time::HiRes::time();
+                warn sprintf("%s.%03d Early block verified, PID %d\n",
+                    scalar(localtime($now)), int(1000 * ($now - int $now)), $$);
+                return;
+            }
+        }
+        Time::HiRes::usleep(100_000);
+    }
+    die "Cannot verify early block; waiting for launchd restart\n";
+}
+
+sub disable_rules {
+    save_mode(undef);
+    pf('', '-a', $anchor, '-F', 'rules') if loaded() =~ /\S/;
+    die "Anchor still has rules\n" if loaded() =~ /\S/;
+    my $token = reference();
+    pf('', '-X', $token) if defined $token;
+    for my $name (qw(ref trial)) {
+        unlink "$runtime/$name" or die "unlink $name: $!\n" if -e "$runtime/$name";
+    }
+}
+
+# The detached timer inherits the code, not a path to a user-editable script.
+# Keep the marker open so a later trial can never reuse its inode.
+sub arm_timer {
+    my ($lock, $watch_lock) = @_;
+    pipe my $reader, my $writer or die "pipe: $!\n";
+    my $pid = fork();
+    die "fork: $!\n" unless defined $pid;
+    if ($pid) {
+        close $writer;
+        my $ready = <$reader> // '';
+        die "Rollback timer failed to start\n" unless $ready eq "ready\n";
+        print "Rollback armed for ", TRIAL_SECONDS, " seconds\n";
+        return;
+    }
+    close $reader;
+    close $lock;
+    close $watch_lock;
+    setsid() >= 0 or die "setsid: $!\n";
+    open STDIN, '<', '/dev/null' or die "$!";
+    open STDOUT, '>', '/dev/null' or die "$!";
+    open STDERR, '>>', "$runtime/rollback.log" or die "$!";
+    open my $guard, '>>', "$runtime/lock" or die "$!";
+    open my $marker, '>', "$runtime/trial" or die "$!";
+    my $deadline = clock_gettime(CLOCK_MONOTONIC) + TRIAL_SECONDS;
+    print {$writer} "ready\n";
+    close $writer;
+    while (1) {
+        sleep 1;
+        last unless -e "$runtime/trial";
+        next if clock_gettime(CLOCK_MONOTONIC) < $deadline;
+        flock $guard, LOCK_EX or die "lock: $!";
+        last unless -e "$runtime/trial" && (stat $marker)[1] == (stat "$runtime/trial")[1];
+        last if eval { disable_rules(); 1 };
+        warn "Rollback failed, retrying: $@";
+        flock $guard, LOCK_UN or die "unlock: $!";
+    }
+    exit 0;
+}
+
+# Compare pfctl's own expansion, including rule order, and read table
+# contents separately: "-s rules" only reports table names.
+sub compare_policy {
+    my ($expected, $live) = @_;
+    my $expanded = pf($expected, '-a', $anchor, '-o', 'none', '-nvf', '-');
+    my @rules = grep { /^(?:pass|block) / } split /\n/, $expanded;
+    my @live = grep { /\S/ } split /\n/, $live;
+    my $same = @rules && join("\n", @rules) eq join("\n", @live);
+    my $tables = 1;
+    while ($expected =~ /^table <(\w+)> const \{ (.+) \}$/mg) {
+        my ($name, $addresses) = ($1, $2);
+        my $actual = pf('', '-a', $anchor, '-t', $name, '-T', 'show');
+        my @want = sort split /, /, $addresses;
+        my @have = sort grep { length } split /\s+/, $actual;
+        $tables = 0 if join(' ', @want) ne join(' ', @have);
+    }
+    return ($same, $tables);
+}
+
+sub doctor {
+    my ($file) = @_;
+    my $severity = 0;
+    my $show = sub {
+        my ($label, $value, $level) = @_;
+        printf "%-22s %s\n", $label, $value;
+        $severity = $level if $level && $level > $severity;
+    };
+    my $check = sub {
+        my ($label, $ok) = @_;
+        $show->($label, $ok ? 'OK' : 'FAIL', $ok ? 0 : 2);
+    };
+    print "Throne Kill Switch\n";
+    my $job = eval { join '', snapshot('/bin/launchctl', 'print', 'system/local.throne-killswitch') };
+    $check->('LaunchDaemon', $job && $job =~ /^\s*state = running\s*$/m &&
+        $job =~ m{^\s*program = /Library/ThroneKillSwitch/throne-ks\s*$}m);
+    my $lock;
+    if (-e "$runtime/lock") {
+        open $lock, '<', "$runtime/lock" or die "lock: $!\n";
+        flock $lock, LOCK_SH or die "flock: $!\n";
+    }
+    my $watching = 0;
+    if (open my $watch, '<', "$runtime/watch.lock") {
+        $watching = !flock($watch, LOCK_SH | LOCK_NB) && $!{EWOULDBLOCK};
+    }
+    $check->('Watcher', $watching);
+    my $live = loaded();
+    my $info = pf('', '-s', 'info');
+    $check->('PF enabled', scalar($info =~ /^Status:\s+Enabled\b/m));
+    $check->('Parent hook', scalar hooked());
+    $check->('Own PF reference', defined reference());
+    $check->('Final outbound block', scalar blocked($live));
+    $show->('Trial', 'ROLLBACK PENDING', 1) if -e "$runtime/trial";
+
+    my $found = eval { detect() };
+    my ($allowed) = $live =~ /\bon (utun[0-9]{1,6})\b/;
+    $allowed //= 'none';
+    $show->('ThroneCore tunnel', $found // 'UNKNOWN', !defined $found ? 2 : $found eq 'none' ? 1 : 0);
+    $show->('Tunnel rule', $allowed, !defined $found || $found ne $allowed ? 2 : 0);
+    my %options;
+    my $expected = eval { generate($file, $found // 'none', \%options) };
+    if (defined $expected) {
+        my ($same, $tables) = compare_policy($expected, $live);
+        $show->('Configuration', 'VALID');
+        $check->('Rules match', $same);
+        $check->('Address tables', $tables);
+        $show->('LAN configured', $options{lan} ? 'YES' : 'NO');
+        $show->('AirDrop configured', $options{airdrop} ? 'YES' : 'NO');
+        $show->('Server IPv6', $options{server_ipv6} ? 'ALLOWED' : 'DISABLED');
+        my $dns = $expected =~ /^pass .*to <ks_.*port \{ [^}]*\b(?:53|853)\b/m;
+        $show->('Direct DNS 53/853', !$same || !$tables ? 'UNKNOWN' :
+            $dns ? 'SERVER EXCEPTION' : 'BLOCK RULES MATCH', $dns ? 1 : 0);
+    } else {
+        my $error = $@;
+        chomp $error;
+        $show->('Configuration', "INVALID ($error)", 2);
+    }
+    # Count global state entries without printing any addresses. A PF state
+    # can belong to another service and is not by itself proof of a leak.
+    my ($count) = $info =~ /^\s*current entries\s+(\d+)\b/im;
+    $show->('System PF states', $count // 'UNKNOWN', !defined $count || $count ? 1 : 0);
+    if ($count) {
+        my $states = pf('', '-s', 'states');
+        my @entries = grep { /(?:->|<-)/ } split /\n/, $states;
+        my $out = grep { /->/ } @entries;
+        my $floating = grep { /^\s*all\s/ } @entries;
+        $show->('State snapshot', @entries ? "outbound $out, floating $floating" : 'NO PARSEABLE ENTRIES');
+        print "Review existing states. Matching traffic can bypass new rules.\n";
+    }
+    $show->('Result', (qw(OK REVIEW FAILED))[$severity]);
+    return $severity;
+}
+
+my $usage = <<'HELP';
+Usage: throne-ks check|enable|reload [--config FILE] [--tun auto|utunN|none]
+       throne-ks watch [--config FILE] [--flush-states] [--early-block]
+       throne-ks trial [--config FILE] [--tun none]
+       throne-ks detect|doctor
+       throne-ks enable|reload [options] [--flush-states]
+       throne-ks status|disable
+       throne-ks FILE [utunN]     # preview only
+HELP
+my $cmd = shift @ARGV // die $usage;
+if ($cmd eq 'detect') {
+    die $usage if @ARGV;
+    my $found = detect();
+    print "$found\n";
+    exit($found eq 'none' ? 1 : 0);
+}
+if ($cmd eq 'doctor') {
+    die $usage if @ARGV;
+    die "Run doctor as root (sudo)\n" if $> != 0;
+    my $rc = eval { doctor("$RealBin/servers.conf") };
+    if ($@) { warn $@; print "Result                 FAILED\n"; exit 2 }
+    exit $rc;
+}
+if ($cmd !~ /\A(?:enable|disable|check|status|reload|watch|trial)\z/) {
+    die $usage if @ARGV > 1 || (@ARGV && $ARGV[0] !~ /\Autun[0-9]{1,6}\z/);
+    my $rules = generate($cmd, $ARGV[0]);
+    validate($rules);
+    print $rules;
+    exit;
+}
+my ($file, $tun, $flush, $early);
+die $usage if @ARGV && $cmd =~ /^(status|disable)$/;
+while (@ARGV) {
+    my $opt = shift;
+    if ($opt eq '--config' && !defined $file && @ARGV) { $file = shift }
+    elsif ($opt eq '--early-block' && !$early && $cmd eq 'watch') { $early = 1 }
+    elsif ($opt eq '--tun' && !defined $tun && @ARGV) { $tun = shift }
+    elsif ($opt eq '--flush-states' && !$flush && $cmd !~ /^(check|trial)$/) { $flush = 1 }
+    else { die $usage }
+}
+die $usage if defined $tun && ($tun !~ /\A(?:utun[0-9]{1,6}|auto|none)\z/
+    || $cmd eq 'watch' || ($cmd eq 'trial' && $tun ne 'none'));
+$file //= "$RealBin/servers.conf";
+if ($cmd eq 'check') {
+    $tun = auto_tun() if ($tun // 'auto') eq 'auto';
+    validate(generate($file, $tun));
+    print "Configuration and PF syntax OK ($file), tunnel: $tun\n";
+    exit;
+}
+die "Run $cmd as root (sudo)\n" if $> != 0;
+umask 0077;
+mkdir $runtime, 0700 or die "mkdir: $!\n" unless -d $runtime;
+open my $lock, '>>', "$runtime/lock" or die "lock: $!\n";
+flock $lock, LOCK_EX or die "flock: $!\n";
+open my $watch_lock, '>>', "$runtime/watch.lock" or die "watch lock: $!\n";
+my $watching = !flock($watch_lock, LOCK_EX | LOCK_NB);
+die "Watcher already running\n" if $watching && $cmd =~ /^(watch|trial)$/;
+$| = 1;
+if ($cmd eq 'disable') {
+    disable_rules();
+    print "Disabled ($anchor)\n";
+    exit;
+}
+die "Trial pending. Wait for rollback or run disable\n" if $cmd ne 'status' && -e "$runtime/trial";
+early_block() if $early;
+my $old = loaded();
+my $hook = hooked();
+my $token = reference();
+my ($current) = $old =~ /\bon (utun[0-9]{1,6})\b/;
+if ($cmd eq 'status') {
+    my $on = running();
+    my $block = blocked($old);
+    my $state = $hook && $on && $block && defined $token ? 'RULES LOADED'
+        : $old =~ /\S/ || defined $token ? 'DEGRADED' : 'DISABLED';
+    my $found = auto_tun();
+    my $mode = -e "$runtime/auto" ? 'auto' : 'manual';
+    $state = 'DEGRADED' if $mode eq 'auto' && ($current // 'none') ne $found;
+    print "$state\nAnchor: $anchor\n";
+    print "Trial rollback pending\n" if -e "$runtime/trial";
+    printf "Watcher: %s\nDetected: %s\n", ($watching ? 'running' : 'off'), $found;
+    printf "PF: %s\nParent hook: %s\nFinal block: %s\nOwn reference: %s\nTunnel rule: %s\n",
+        ($on ? 'enabled' : 'disabled'), ($hook ? 'yes' : 'no'), ($block ? 'yes' : 'no'),
+        (defined $token ? 'yes' : 'no'), ($current // 'none');
+    exit($state eq 'DEGRADED' ? 2 : 0);
+}
+die "Missing com.apple/* filter anchor; main rules left untouched\n" unless $hook;
+die "Run enable first\n" if $cmd eq 'reload' && (!defined $token || !blocked($old) || !running());
+$tun //= 'auto';
+my $auto = $tun eq 'auto';
+my $base = generate($file, undef);
+# Subscribe before discovery so interface changes during startup are queued.
+my ($sock, $owner);
+$sock = route_socket() if $auto && $cmd =~ /^(watch|trial)$/;
+$tun = auto_tun(\$owner) if $auto;
+my $rules = with_tunnel($base, $tun);
+validate($rules);
+if ($cmd eq 'trial') {
+    die "Trial requires a disabled anchor\n" if $old =~ /\S/ || defined $token;
+    die "Trial requires an active Throne tunnel\n" if $auto && $tun eq 'none';
+    arm_timer($lock, $watch_lock);
+}
+my $fresh = !defined $token;
+$token = acquire() if $fresh;
+# Replace the anchor in one transaction. Never flush before a reload.
+eval {
+    pf($rules, '-a', $anchor, '-o', 'none', '-f', '-');
+    1;
+} or do {
+    my $error = $@;
+    if ($fresh) {
+        pf('', '-X', $token);
+        unlink "$runtime/ref";
+    }
+    die $error;
+};
+save_mode($auto ? $base : undef);
+die "PF verification failed; inspect status or run disable\n"
+    unless running() && hooked() && blocked(scalar loaded()) && defined reference();
+if ($flush) {
+    pf('', '-F', 'states');
+} else {
+    warn "Existing PF states may bypass new rules. --flush-states resets ALL connections.\n";
+}
+print "Rules loaded ($anchor), tunnel: $tun\n";
+warn scalar(localtime) . " PF verified, watcher PID $$, tunnel: $tun\n" if $cmd eq 'watch';
+monitor($lock, $sock, $owner) if $cmd eq 'watch' || ($cmd eq 'trial' && $auto);
+print "Trial rolled back\n" if $cmd eq 'trial' && !-e "$runtime/trial";

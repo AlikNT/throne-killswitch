@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+# Restrict the input to the index. Never stage edits to application files.
+if git ls-files --cached | grep -Ei '(^|/)(servers\.conf[^/]*|\.env(\..*)?|[^/]+\.(local\.conf|pcap(ng)?|pem|key|p12|log))$'; then
+    echo "Remove private configuration, keys and logs from the Git index." >&2
+    exit 1
+fi
+target=docs/CONTEXT.md
+if ! git diff --quiet -- "$target"; then
+    echo "$target has unstaged changes. Review and stage or restore it first." >&2
+    exit 1
+fi
+perl scripts/context.pl --staged
+git add -- "$target"

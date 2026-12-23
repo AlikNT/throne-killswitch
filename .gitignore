@@ -1,0 +1,15 @@
+# Private server lists, editor copies and generated diagnostics
+servers.conf*
+!servers.example.conf
+*.local.conf
+.env
+.env.*
+*.log
+*.pcap
+*.pcapng
+*.key
+*.pem
+*.p12
+.DS_Store
+*.swp
+*~
