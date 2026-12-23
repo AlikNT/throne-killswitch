@@ -170,10 +170,14 @@ configuration and managed link. The project directory and logs remain.
 - Existing PF states can pass traffic without evaluating new rules. The
   service does not automatically clear them. `--flush-states` on enable or
   reload resets **all** PF states and can interrupt unrelated connections.
-- The watcher uses routing notifications, a PID check and a full check
-  every 10 seconds. Missed events, interface name reuse and changes to other
-  PF rules can affect protection. A detected interface does not guarantee
-  VPN server reachability.
+- macOS routing notifications (`PF_ROUTE`) trigger a tunnel check as soon as
+  the watcher processes the event. Every 10 seconds, a fallback check
+  revalidates the tunnel and PF even if no notification arrived. The watcher
+  also checks whether the known ThroneCore PID still exists about once a
+  second, using a system call. If the routing socket is unavailable, the
+  watcher polls for the tunnel once a second. Missed events, interface name
+  reuse and changes to other PF rules can affect protection. A detected
+  interface does not guarantee VPN server reachability.
 - DNS on ports 53 and 853 is blocked outside the tunnel except for explicit
   server exceptions. The tool does not identify DNS over HTTPS within
   otherwise allowed traffic. AirDrop and external IPv6 need further testing.
